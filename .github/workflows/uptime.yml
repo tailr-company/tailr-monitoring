@@ -1,0 +1,83 @@
+name: uptime
+# Lightweight external uptime + TLS monitor for tailr.uk. Runs on GitHub's cron
+# (~every 5 min; GitHub may delay it). Retries before alerting to avoid false
+# alarms, opens ONE tracked incident issue when down (+ fails the run so GitHub
+# emails you), and auto-resolves the issue when the site recovers.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: uptime
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TITLE: '🔴 Tailr production is DOWN'
+    steps:
+      - name: Probe endpoints (3 retries each — ignore transient blips)
+        id: probe
+        run: |
+          set +e
+          # "url|expected_code|substring_that_must_be_in_body"
+          CHECKS=(
+            'https://www.tailr.uk/api/health|200|"ok":true'
+            'https://www.tailr.uk/|200|'
+            'https://www.tailr.uk/app|200|'
+            'https://www.tailr.uk/pricing|200|'
+            'https://tailr.uk/|308|'
+          )
+          fails=""
+          for spec in "${CHECKS[@]}"; do
+            url="${spec%%|*}"; rest="${spec#*|}"; want="${rest%%|*}"; needle="${rest#*|}"
+            ok=0
+            for a in 1 2 3; do
+              code=$(curl -sSL --max-redirs 0 -o /tmp/b -w "%{http_code}" --max-time 25 "$url" 2>/dev/null)
+              if [ "$code" = "$want" ] && { [ -z "$needle" ] || grep -qF "$needle" /tmp/b; }; then ok=1; break; fi
+              sleep 20
+            done
+            [ "$ok" = 1 ] || fails="${fails}"$'\n'"- ${url} (last code=${code:-none})"
+          done
+          # TLS expiry (Caddy renews at ~30 days left; alert under 12)
+          end=$(echo | openssl s_client -servername www.tailr.uk -connect www.tailr.uk:443 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+          if [ -n "$end" ]; then
+            days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
+            echo "TLS valid $days more days (until $end)"
+            [ "$days" -lt 12 ] && fails="${fails}"$'\n'"- TLS cert expires in ${days} days — auto-renewal may be broken"
+          fi
+          if [ -n "$fails" ]; then
+            { echo "status=down"; echo "detail<<EOF"; echo "$fails"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+          else
+            echo "status=up" >> "$GITHUB_OUTPUT"
+            echo "All checks green ✅"
+          fi
+
+      - name: Open / update incident + fail the run
+        if: steps.probe.outputs.status == 'down'
+        run: |
+          num=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label incident --json number,title \
+                --jq ".[] | select(.title==env.TITLE) | .number" | head -1)
+          body=$(printf 'Uptime check failed at %s.\n\n**Failing:**%s\n\nRun: %s/%s/actions/runs/%s' \
+                 "$(date -u '+%Y-%m-%d %H:%M UTC')" "${{ steps.probe.outputs.detail }}" \
+                 "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          if [ -z "$num" ]; then
+            echo "$body" | gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --label incident --body-file -
+          else
+            echo "$body" | gh issue comment "$num" -R "$GITHUB_REPOSITORY" --body-file -
+          fi
+          echo "::error::Tailr is DOWN"
+          exit 1
+
+      - name: Auto-resolve incident when healthy
+        if: steps.probe.outputs.status == 'up'
+        run: |
+          for n in $(gh issue list -R "$GITHUB_REPOSITORY" --state open --label incident --json number,title \
+                     --jq ".[] | select(.title==env.TITLE) | .number"); do
+            gh issue comment "$n" -R "$GITHUB_REPOSITORY" --body "✅ Recovered — all checks green at $(date -u '+%Y-%m-%d %H:%M UTC')."
+            gh issue close "$n" -R "$GITHUB_REPOSITORY"
+          done
