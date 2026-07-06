@@ -37,7 +37,7 @@ jobs:
             url="${spec%%|*}"; rest="${spec#*|}"; want="${rest%%|*}"; needle="${rest#*|}"
             ok=0
             for a in 1 2 3; do
-              code=$(curl -sSL --max-redirs 0 -o /tmp/b -w "%{http_code}" --max-time 25 "$url" 2>/dev/null)
+              code=$(curl -sS -o /tmp/b -w "%{http_code}" --max-time 25 "$url" 2>/dev/null)
               if [ "$code" = "$want" ] && { [ -z "$needle" ] || grep -qF "$needle" /tmp/b; }; then ok=1; break; fi
               sleep 20
             done
