@@ -30,7 +30,7 @@ jobs:
             'https://www.tailr.uk/|200|'
             'https://www.tailr.uk/app|200|'
             'https://www.tailr.uk/pricing|200|'
-            'https://tailr.uk/|308|'
+            'https://tailr.uk/|301|'
           )
           fails=""
           for spec in "${CHECKS[@]}"; do
