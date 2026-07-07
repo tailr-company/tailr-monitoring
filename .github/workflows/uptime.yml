@@ -19,6 +19,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TITLE: '🔴 Tailr production is DOWN'
+      # Bearer token for the deep-health probe (must match the server's .env
+      # HEALTH_TOKEN). GitHub masks it in logs; the curl sends it as a header only.
+      HEALTH_TOKEN: ${{ secrets.HEALTH_TOKEN }}
     steps:
       - name: Probe endpoints (3 retries each — ignore transient blips)
         id: probe
@@ -43,6 +46,26 @@ jobs:
             done
             [ "$ok" = 1 ] || fails="${fails}"$'\n'"- ${url} (last code=${code:-none})"
           done
+          # Deep health — memory / queue / Redis PRESSURE (not just up/down). The
+          # probe returns 200 when healthy and 503 when `degraded`, so this catches
+          # a box that's still answering but about to OOM/overload. Retries ride out
+          # a transient spike; on sustained failure the body's `reasons` say WHY.
+          if [ -n "$HEALTH_TOKEN" ]; then
+            dok=0
+            for a in 1 2 3; do
+              dcode=$(curl -sS -o /tmp/deep -w "%{http_code}" --max-time 25 \
+                -H "Authorization: Bearer $HEALTH_TOKEN" \
+                https://www.tailr.uk/api/health/deep 2>/dev/null)
+              [ "$dcode" = "200" ] && { dok=1; break; }
+              sleep 20
+            done
+            if [ "$dok" != 1 ]; then
+              reasons=$(grep -o '"reasons":\[[^]]*\]' /tmp/deep 2>/dev/null)
+              fails="${fails}"$'\n'"- /api/health/deep DEGRADED (code=${dcode:-none}) ${reasons}"
+            fi
+          else
+            echo "::warning::HEALTH_TOKEN secret not set — skipping deep-health probe"
+          fi
           # TLS expiry (Caddy renews at ~30 days left; alert under 12)
           end=$(echo | openssl s_client -servername www.tailr.uk -connect www.tailr.uk:443 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
           if [ -n "$end" ]; then
